@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# opencode-subagent — hand a self-contained subtask to an OpenCode worker running any model.
+# usage: opencode-subagent [-r] [-m <provider/model>] [-s <session-id>] [-t <secs>] '<task>'
+#   -r  read-only worker: may only read, glob and grep below the current directory
+#   -m  model (default $OPENCODE_SUBAGENT_MODEL, else OpenCode's default)   -s  continue a prior session
+#   -t  deadline once the run leaves the queue, positive integer seconds, no leading zeros (default 1800)
+# exit 10 = in cooldown or queued >20 min behind this machine's other runs, 11 = worker infra failure/deadline (cooldown opened): do the work yourself, do not retry now.
+# Mode is bound to each session: a read-only session can NEVER resume as a writable one.
+set -uo pipefail
+NAME=opencode-subagent
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/$NAME"
+mkdir -p "$CACHE_DIR" && chmod 700 "$CACHE_DIR" || exit 2
+COOLDOWN_FILE="$CACHE_DIR/cooldown"
+TIMER=$(command -v gtimeout || command -v timeout) || { echo "$NAME: GNU timeout not found (macOS: brew install coreutils)" >&2; exit 2; }
+command -v flock >/dev/null || { echo "$NAME: flock not found (macOS: brew install flock)" >&2; exit 2; }
+MODEL="${OPENCODE_SUBAGENT_MODEL:-}"
+TIMEOUT="${OPENCODE_SUBAGENT_TIMEOUT:-1800}"
+SESSION=""; WANT_R=0
+while getopts ":m:s:t:rh" o; do
+  case $o in
+    m) MODEL="$OPTARG" ;;
+    s) SESSION="$OPTARG" ;;
+    t) TIMEOUT="$OPTARG" ;;
+    r) WANT_R=1 ;;
+    h) sed -n '2,8p' "$0"; exit 0 ;;
+    \?) echo "$NAME: unknown flag -$OPTARG" >&2; exit 2 ;;
+    :)  echo "$NAME: flag -$OPTARG needs an argument" >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND-1))
+[ $# -gt 0 ] || { echo "usage: $NAME [-r] [-m provider/model] [-s <id>] [-t secs] '<task>'" >&2; exit 2; }
+case $TIMEOUT in (*[!0-9]*|''|0*) echo "$NAME: timeout must be a positive integer, got '$TIMEOUT'" >&2; exit 2 ;; esac
+# The worker can read everything below its directory, so never start it at the top of a home or the disk.
+case $PWD in ("$HOME"|/|"${HOME%/*}") echo "$NAME: refusing to run in $PWD: the worker can read everything below it. cd into the project first." >&2; exit 2 ;; esac
+
+# --- session + mode binding ---
+# Resume REQUIRES the local mode record (written before the original run): without it we refuse
+# rather than guess the mode of a session that may be read-only. Fail closed.
+if [ -n "$SESSION" ]; then
+  case $SESSION in (ses_[A-Za-z0-9]*) ;; *) echo "$NAME: bad session id '$SESSION'" >&2; exit 2 ;; esac
+  MODE_FILE="$CACHE_DIR/sess-$SESSION"
+  if [ ! -f "$MODE_FILE" ]; then
+    echo "$NAME: no mode record for session $SESSION — refusing to guess its mode (it may be read-only). Omit -s to start a fresh session." >&2
+    exit 2
+  fi
+  MODE=$(cat "$MODE_FILE")
+  if [ "$MODE" = consult ]; then
+    WANT_R=1
+  elif [ "$WANT_R" = 1 ]; then
+    echo "$NAME: session $SESSION is a WRITABLE session; -r cannot be applied to it. Start a fresh read-only one (omit -s)." >&2
+    exit 2
+  elif [ "$MODE" != build ]; then
+    echo "$NAME: unreadable mode record for session $SESSION — refusing to run." >&2
+    exit 2
+  fi
+else
+  MODE=$([ "$WANT_R" = 1 ] && echo consult || echo build)
+  SESSION="ses_$(head -c24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c20)"
+  printf '%s' "$MODE" >"$CACHE_DIR/sess-$SESSION" || exit 2
+fi
+
+# --- queue: one run at a time from this machine, so parallel runs neither slow each other past the
+# deadline nor hog a shared server. The lock dies with this shell; children never hold it (9>&- below).
+QUEUE_WAIT="${OPENCODE_SUBAGENT_QUEUE_WAIT:-1200}"
+exec 9>"$CACHE_DIR/run.lock"
+if ! flock -w "$QUEUE_WAIT" 9; then
+  echo "WORKER DOWN — $NAME busy: queued ${QUEUE_WAIT}s behind other runs from this machine. Do the work yourself; do not retry now." >&2
+  exit 10
+fi
+
+# --- cooldown fast-fail (breaker is per-user, per-machine) ---
+now=$(date +%s)
+exp=$(head -c 32 "$COOLDOWN_FILE" 2>/dev/null | tr -dc 0-9)
+if [ -n "$exp" ] && [ "$exp" -gt "$now" ]; then
+  echo "WORKER DOWN — $NAME offline, cooldown $((exp - now))s left. Do the work yourself; do not retry now." >&2
+  exit 10
+fi
+open_breaker() {
+  local t; t=$(mktemp "$COOLDOWN_FILE.XXXXXX") || return 1
+  echo $(( $(date +%s) + 60 )) >"$t" && mv -f "$t" "$COOLDOWN_FILE" || { rm -f "$t"; return 1; }
+}
+
+# --- agent: build = OpenCode's built-in agent, auto-approving anything not explicitly denied.
+# consult = deny-all agent injected here, so it needs no config edits; a repo's opencode.json
+# or .opencode/ (config and plugins) could re-open it, so project config is switched off.
+ARGS=(--archived)
+[ -n "$MODEL" ] && ARGS+=(-m "$MODEL")
+if [ "$MODE" = consult ]; then
+  # shortcut: replaces any OPENCODE_CONFIG_CONTENT you set yourself, for -r runs only; merge JSON if someone needs both.
+  export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_CONTENT='{"agent":{"subagent-consult":{"description":"Read-only worker for opencode-subagent -r: read, glob and grep only.","mode":"primary","permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny",".env":"deny",".env.*":"deny"},"glob":"allow","grep":"allow"}}}}'
+  ARGS+=(--agent subagent-consult)
+else
+  ARGS+=(--agent build --auto)
+fi
+
+# --- anti-loop preamble is sent WITH the task (not in global config, so interactive sessions are untouched) ---
+PROMPT="You are a delegated worker: complete this task directly yourself. Do not invoke $NAME, opencode, claude, codex, or spawn subagents.
+
+TASK: $*"
+OUT=$(mktemp "${TMPDIR:-/tmp}/$NAME.XXXXXX") || exit 2
+trap 'rm -f "$OUT"' EXIT
+"$TIMER" -k 10 "$TIMEOUT" opencode run "${ARGS[@]}" --session "$SESSION" -- "$PROMPT" </dev/null >"$OUT" 2>&1 9>&-
+rc=$?
+
+if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then   # deadline / force-kill — slow or dead; retrying now won't help
+  open_breaker || echo "$NAME: could not record cooldown" >&2
+  echo "WORKER DOWN — session $SESSION hit the ${TIMEOUT}s deadline (exit $rc), 60s cooldown opened. The worker may still be running in OpenCode's service: check for PARTIAL EDITS and stop it before continuing this task elsewhere." >&2
+  exit 11
+fi
+# Infra-ish = nonzero exit with a connection error early in the output. Other nonzero exits (126/127/…) print their diagnostics and pass through — a missing binary is not a dead model server.
+# shortcut: regex on first 4KB, not structured error events; a task whose own early output quotes these strings trips a false cooldown — upgrade to --format json error-event parsing if it bites.
+INFRA='ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|FailedToOpenSocket|fetch failed|Connection error|[Cc]onnection (refused|closed|error)|Unable to connect|unable to connect'
+if [ $rc -ne 0 ] && head -c 4000 "$OUT" | grep -qE "$INFRA"; then
+  open_breaker || echo "$NAME: could not record cooldown" >&2
+  echo "WORKER DOWN — model server unreachable (exit $rc), 60s cooldown opened. Do the work yourself; do not retry now." >&2
+  exit 11
+fi
+
+cat "$OUT"
+[ $rc -eq 10 ] || [ $rc -eq 11 ] && rc=3   # a child's exit 10/11 must not impersonate the wrapper's breaker codes
+M=; [ -n "$MODEL" ] && M=" -m $MODEL"
+if [ "$MODE" = consult ]; then
+  echo "[$NAME read-only session $SESSION — follow up: $NAME -r$M -s $SESSION '<next>']"
+else
+  echo "[$NAME session $SESSION — follow up: $NAME$M -s $SESSION '<next>']"
+fi
+exit $rc
