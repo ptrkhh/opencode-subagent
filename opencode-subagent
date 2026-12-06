@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # opencode-subagent — hand a self-contained subtask to an OpenCode worker running any model.
-# usage: opencode-subagent [-r] [-m <provider/model>] [-s <session-id>] [-t <secs>] '<task>'
+# usage: opencode-subagent [-r|-w] [-m <provider/model>] [-s <session-id>] [-t <secs>] '<task>'
 #   -r  read-only worker: may only read, glob and grep below the current directory
+#   -w  web worker: this script fetches the http(s) URLs in the task as text; a read-only worker answers from them, and its quotes are checked
 #   -m  model (default $OPENCODE_SUBAGENT_MODEL, else OpenCode's default)   -s  continue a prior session
 #   -t  deadline once the run leaves the queue, positive integer seconds, no leading zeros (default 1800)
 # exit 10 = in cooldown or queued >20 min behind this machine's other runs, 11 = worker infra failure/deadline (cooldown opened): do the work yourself, do not retry now.
@@ -15,23 +16,24 @@ TIMER=$(command -v gtimeout || command -v timeout) || { echo "$NAME: GNU timeout
 command -v flock >/dev/null || { echo "$NAME: flock not found (macOS: brew install flock)" >&2; exit 2; }
 MODEL="${OPENCODE_SUBAGENT_MODEL:-}"
 TIMEOUT="${OPENCODE_SUBAGENT_TIMEOUT:-1800}"
-SESSION=""; WANT_R=0
-while getopts ":m:s:t:rh" o; do
+SESSION=""; WANT_R=0; WANT_W=0
+while getopts ":m:s:t:rwh" o; do
   case $o in
     m) MODEL="$OPTARG" ;;
     s) SESSION="$OPTARG" ;;
     t) TIMEOUT="$OPTARG" ;;
     r) WANT_R=1 ;;
-    h) sed -n '2,8p' "$0"; exit 0 ;;
+    w) WANT_W=1 ;;
+    h) sed -n '2,9p' "$0"; exit 0 ;;
     \?) echo "$NAME: unknown flag -$OPTARG" >&2; exit 2 ;;
     :)  echo "$NAME: flag -$OPTARG needs an argument" >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND-1))
-[ $# -gt 0 ] || { echo "usage: $NAME [-r] [-m provider/model] [-s <id>] [-t secs] '<task>'" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: $NAME [-r|-w] [-m provider/model] [-s <id>] [-t secs] '<task>'" >&2; exit 2; }
 case $TIMEOUT in (*[!0-9]*|''|0*) echo "$NAME: timeout must be a positive integer, got '$TIMEOUT'" >&2; exit 2 ;; esac
-# The worker can read everything below its directory, so never start it at the top of a home or the disk.
-case $PWD in ("$HOME"|/|"${HOME%/*}") echo "$NAME: refusing to run in $PWD: the worker can read everything below it. cd into the project first." >&2; exit 2 ;; esac
+# The worker can read everything below its directory, so never start it at the top of a home or the disk (-w runs it in its own folder).
+[ "$WANT_W" = 1 ] || case $PWD in ("$HOME"|/|"${HOME%/*}") echo "$NAME: refusing to run in $PWD: the worker can read everything below it. cd into the project first." >&2; exit 2 ;; esac
 
 # --- session + mode binding ---
 # Resume REQUIRES the local mode record (written before the original run): without it we refuse
@@ -44,19 +46,138 @@ if [ -n "$SESSION" ]; then
     exit 2
   fi
   MODE=$(cat "$MODE_FILE")
-  if [ "$MODE" = consult ]; then
-    WANT_R=1
-  elif [ "$WANT_R" = 1 ]; then
-    echo "$NAME: session $SESSION is a WRITABLE session; -r cannot be applied to it. Start a fresh read-only one (omit -s)." >&2
-    exit 2
-  elif [ "$MODE" != build ]; then
-    echo "$NAME: unreadable mode record for session $SESSION — refusing to run." >&2
-    exit 2
-  fi
+  case $MODE in
+    web) ;;
+    consult) [ "$WANT_W" = 0 ] || { echo "$NAME: session $SESSION was started without -w; -w cannot be applied to it. Start a fresh one (omit -s)." >&2; exit 2; } ;;
+    build) [ "$WANT_R$WANT_W" = 00 ] || { echo "$NAME: session $SESSION is a WRITABLE session; -r/-w cannot be applied to it. Start a fresh one (omit -s)." >&2; exit 2; } ;;
+    *) echo "$NAME: unreadable mode record for session $SESSION — refusing to run." >&2; exit 2 ;;
+  esac
 else
-  MODE=$([ "$WANT_R" = 1 ] && echo consult || echo build)
+  MODE=build; [ "$WANT_R" = 1 ] && MODE=consult; [ "$WANT_W" = 1 ] && MODE=web
   SESSION="ses_$(head -c24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c20)"
   printf '%s' "$MODE" >"$CACHE_DIR/sess-$SESSION" || exit 2
+fi
+
+# --- web: this script fetches the pages and the worker only reads the saved text, so no page can make it fetch more.
+# `web fetch '<task>'` saves each http(s) URL in the task as page-<hash>.txt in the current folder and lists them;
+# `web check <file>` checks the quotes in an answer against those pages.
+web() {
+  "$TIMER" 600 python3 -I - "$@" <<'PY'
+import glob, hashlib, html.parser, re, sys, urllib.request
+
+SKIP = {'script', 'style', 'noscript', 'svg', 'template'}
+BLOCK = set('address article aside blockquote br dd div dl dt figcaption figure footer h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table title tr ul'.split())
+FOLD = str.maketrans({'"': "'", '“': "'", '”': "'", '‘': "'", '’': "'", '–': '-', '—': '-', '`': None, '*': None})  # a quoted quote swaps " for '
+MAX = 5_000_000
+
+
+class Text(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.out, self.skip, self.pre = [], 0, 0
+
+    def handle_starttag(self, tag, attrs):
+        self.skip += tag in SKIP
+        self.pre += tag == 'pre'
+        if tag in BLOCK:
+            self.out.append('\n')
+        elif tag in ('td', 'th'):
+            self.out.append(' | ')
+
+    def handle_endtag(self, tag):
+        self.skip = max(0, self.skip - (tag in SKIP))
+        self.pre = max(0, self.pre - (tag == 'pre'))
+        if tag in BLOCK:
+            self.out.append('\n')
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if not self.pre:
+            data = re.sub(r'\s+', ' ', data)
+            if not self.out or self.out[-1].endswith('\n'):
+                data = data.lstrip()
+        if data:
+            self.out.append(data)
+
+
+def page_text(body, ctype, charset):
+    # shortcut: no <meta charset> sniffing, so a page whose header names no charset is read as UTF-8; no JavaScript either.
+    try:
+        text = body.decode(charset or 'utf-8', 'replace')
+    except LookupError:
+        text = body.decode('utf-8', 'replace')
+    if ctype in ('text/html', 'application/xhtml+xml'):
+        parser = Text()
+        parser.feed(text)
+        parser.close()
+        text = re.sub(r'\n{3,}', '\n\n', re.sub(r'[ \t]+\n', '\n', ''.join(parser.out)))
+    return text.strip()
+
+
+def urls(task):
+    found = []
+    for url in re.findall(r'https?://[^\s<>"\'`]+', task):
+        while True:  # drop sentence punctuation and unbalanced closing brackets, e.g. of a markdown link
+            url = url.rstrip('.,;:!?*')
+            if url[-1] in ')]' and url.count(url[-1]) > url.count('(' if url[-1] == ')' else '['):
+                url = url[:-1]
+            else:
+                break
+        if url not in found:
+            found.append(url)
+    return found
+
+
+def fetch(task):
+    for url in urls(task):
+        name = f'page-{hashlib.sha256(url.encode()).hexdigest()[:8]}.txt'
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; opencode-subagent)'})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body, ctype, charset, final = r.read(MAX + 1), r.headers.get_content_type(), r.headers.get_content_charset(), r.geturl()
+            if not ctype.startswith('text/') and not ctype.endswith(('json', 'xml')):
+                raise ValueError(f'{ctype} is not text')
+            text = page_text(body[:MAX], ctype, charset) + ('\n[truncated]' if len(body) > MAX else '')
+            with open(name, 'w', encoding='utf-8') as f:
+                f.write(f'URL: {final}\n\n{text}\n')
+            print(f'{name}  {url}')
+        except Exception as e:
+            print(f'could not fetch {url}: {e}')
+            print(f'opencode-subagent: could not fetch {url}: {e}', file=sys.stderr)
+    return 0 if glob.glob('page-*.txt') else 1
+
+
+def norm(s):
+    return ' '.join(s.translate(FOLD).lower().split()).strip(' .,;:')
+
+
+def check(answer):
+    pages = norm(' '.join(open(f, encoding='utf-8').read() for f in glob.glob('page-*.txt')))
+    with open(answer, encoding='utf-8', errors='replace') as f:
+        quotes = [q for q in re.findall(r'["“]([^"“”\n]*)["”]', f.read()) if len(norm(q)) >= 20]
+    missing = [q for q in quotes if not all(norm(part) in pages for part in re.split(r'\.\.\.|…', q))]
+    if not quotes:
+        print('[quote check: the answer has no quotes to check]')
+    else:
+        print(f'[quote check: {len(quotes) - len(missing)} of {len(quotes)} quotes found verbatim in the saved pages'
+              + ''.join(f'; NOT found: "{q[:100]}"' for q in missing) + ']')
+    return 0
+
+
+sys.exit(fetch(sys.argv[2]) if sys.argv[1] == 'fetch' else check(sys.argv[2]))
+PY
+}
+WEB_NOTE=
+if [ "$MODE" = web ]; then
+  command -v python3 >/dev/null || { echo "$NAME: -w needs python3" >&2; exit 2; }
+  # shortcut: pages stay in the cache folder for follow-ups and are never pruned; delete old web-* folders there if it grows.
+  mkdir -p "$CACHE_DIR/web-$SESSION" && cd "$CACHE_DIR/web-$SESSION" || exit 2
+  LIST=$(web fetch "$*") || { echo "$NAME: -w has no page to read: name an http(s) URL that loads, or fetch it yourself." >&2; exit 2; }
+  WEB_NOTE="
+The web pages for this task were fetched for you and saved as text files in your working directory; each starts with its URL. You cannot fetch anything else: answer only from these files, and say plainly when they don't cover something. Back every claim with a short verbatim quote from the files, in double quotes.
+$LIST
+"
 fi
 
 # --- queue: one run at a time from this machine, so parallel runs neither slow each other past the
@@ -81,12 +202,12 @@ open_breaker() {
 }
 
 # --- agent: build = OpenCode's built-in agent, auto-approving anything not explicitly denied.
-# consult = deny-all agent injected here, so it needs no config edits; a repo's opencode.json
+# consult and web = deny-all agent injected here, so it needs no config edits; a repo's opencode.json
 # or .opencode/ (config and plugins) could re-open it, so project config is switched off.
 ARGS=(--archived)
 [ -n "$MODEL" ] && ARGS+=(-m "$MODEL")
-if [ "$MODE" = consult ]; then
-  # shortcut: replaces any OPENCODE_CONFIG_CONTENT you set yourself, for -r runs only; merge JSON if someone needs both.
+if [ "$MODE" != build ]; then
+  # shortcut: replaces any OPENCODE_CONFIG_CONTENT you set yourself, for -r and -w runs only; merge JSON if someone needs both.
   export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_CONTENT='{"agent":{"subagent-consult":{"description":"Read-only worker for opencode-subagent -r: read, glob and grep only.","mode":"primary","permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny",".env":"deny",".env.*":"deny"},"glob":"allow","grep":"allow"}}}}'
   ARGS+=(--agent subagent-consult)
 else
@@ -95,7 +216,7 @@ fi
 
 # --- anti-loop preamble is sent WITH the task (not in global config, so interactive sessions are untouched) ---
 PROMPT="You are a delegated worker: complete this task directly yourself. Do not invoke $NAME, opencode, claude, codex, or spawn subagents.
-
+$WEB_NOTE
 TASK: $*"
 OUT=$(mktemp "${TMPDIR:-/tmp}/$NAME.XXXXXX") || exit 2
 trap 'rm -f "$OUT"' EXIT
@@ -117,10 +238,13 @@ if [ $rc -ne 0 ] && head -c 4000 "$OUT" | grep -qE "$INFRA"; then
 fi
 
 cat "$OUT"
+[ "$MODE" = web ] && web check "$OUT"
 [ $rc -eq 10 ] || [ $rc -eq 11 ] && rc=3   # a child's exit 10/11 must not impersonate the wrapper's breaker codes
 M=; [ -n "$MODEL" ] && M=" -m $MODEL"
 if [ "$MODE" = consult ]; then
   echo "[$NAME read-only session $SESSION — follow up: $NAME -r$M -s $SESSION '<next>']"
+elif [ "$MODE" = web ]; then
+  echo "[$NAME web session $SESSION — follow up: $NAME -w$M -s $SESSION '<next>']"
 else
   echo "[$NAME session $SESSION — follow up: $NAME$M -s $SESSION '<next>']"
 fi

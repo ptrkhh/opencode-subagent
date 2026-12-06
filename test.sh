@@ -12,6 +12,7 @@ case ${FAKE:-ok} in
   sleep) sleep 5 ;;
   infra) echo "Error: connect ECONNREFUSED 127.0.0.1:8080"; exit 1 ;;
   ten)   exit 10 ;;
+  web)   echo "PWD=$PWD"; echo "It says \"The max-age directive sets the 'freshness' lifetime.\" and \"this sentence is nowhere on the page\"." ;;
 esac
 EOF
 chmod +x "$T/bin/opencode"
@@ -54,6 +55,26 @@ flock "$T/cache/opencode-subagent/run.lock" sleep 4 & sleep 0.5
 OPENCODE_SUBAGENT_QUEUE_WAIT=1 "$S" 'x' >"$T/o" 2>&1; rc=$?
 check "queue wait over the limit gives exit 10" '[ $rc = 10 ] && grep -q busy "$T/o"'
 wait
+
+# --- web mode: a local server stands in for the web
+mkdir -p "$T/www"
+printf '<html><head><title>Doc</title><script>var s = "script text"</script></head><body><p>The max-age directive\n  sets the "freshness" lifetime.</p></body></html>' >"$T/www/doc.html"
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+(cd "$T/www" && exec python3 -m http.server -b 127.0.0.1 "$port") >/dev/null 2>&1 & srv=$!
+for i in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
+U="http://127.0.0.1:$port/doc.html"
+fresh; out=$(cd "$HOME" && FAKE=web "$S" -w "What does $U say?"); rc=$?
+page=$(ls "$T"/cache/opencode-subagent/web-ses_*/page-*.txt)
+check "-w saves the page as text, without scripts" 'grep -q "^URL: $U" "$page" && grep -q "^The max-age directive sets the \"freshness\" lifetime.$" "$page" && ! grep -q "script text" "$page"'
+check "-w starts even in \$HOME and runs the read-only agent in the pages folder" '[ $rc = 0 ] && grep -q -- "--agent subagent-consult" <<<"$out" && grep -q "^PWD=$T/cache/opencode-subagent/web-ses_" <<<"$out"'
+check "-w checks the quotes in the answer against the pages" 'grep -q "NOT found: \"this sentence is nowhere on the page\"" <<<"$out" && ! grep -q "NOT found: \"The max-age" <<<"$out"'
+wsid=$(grep -o 'ses_[A-Za-z0-9]*' <<<"$out" | tail -1)
+out=$(FAKE=web "$S" -s "$wsid" 'and more?'); rc=$?
+check "a -w session resumes in its pages folder" '[ $rc = 0 ] && grep -q "^PWD=$T/cache/opencode-subagent/web-$wsid$" <<<"$out"'
+rsid=$("$S" -r 'x' | grep -o 'ses_[A-Za-z0-9]*' | tail -1)
+"$S" -w -s "$rsid" 'x' >"$T/o" 2>&1; check "-w on a session started without it is refused" '[ $? = 2 ] && grep -q "started without -w" "$T/o"'
+"$S" -w "http://127.0.0.1:$port/missing.html" >"$T/o" 2>&1; check "-w exits 2 when no page loads" '[ $? = 2 ] && grep -q 404 "$T/o"'
+kill "$srv"; wait "$srv" 2>/dev/null
 
 # --- lookup-reminder hook ---
 H="$ROOT/hooks/lookup-reminder.py"
