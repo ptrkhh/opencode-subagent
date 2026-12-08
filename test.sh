@@ -94,4 +94,19 @@ r=$(ev Read '{"file_path":"b"}' "$big" | python3 "$H")
 check "hook reminds after 500+ lines" 'grep -q "additionalContext" <<<"$r"'
 rm -f "${TMPDIR:-/tmp}/subagent-reminder-$(id -u)-t-$$.json"
 
+# --- claude-cold-resume: a fake `claude` logs its folder and arguments
+C="$T/claude/projects/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$T/proj")"; mkdir -p "$C" "$T/proj/sub"
+printf '#!/usr/bin/env bash\necho "$PWD | $*" >>"$CLAUDE_LOG"\n' >"$T/bin/claude"; chmod +x "$T/bin/claude"
+row() { printf '{"type":"assistant","timestamp":"%s","cwd":"%s","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":%s,"output_tokens":90}}}\n' "$(date -u -d "$1 seconds ago" +%FT%T.000Z)" "${3:-$T/proj}" "$2"; }
+{ row 7300 90000; row 7200 150000 "$T/proj/sub"; } >"$C/cold.jsonl"; row 60 150000 >"$C/warm.jsonl"; row 7200 50000 >"$C/small.jsonl"
+{ row 7200 150000; echo '{"type":"system","subtype":"compact_boundary"}'; } >"$C/done.jsonl"
+R() { local d=$1; shift; : >"$T/log"; (cd "$d" && CLAUDE_LOG="$T/log" CLAUDE_CONFIG_DIR="$T/claude" "$ROOT/claude-cold-resume" "$@"); }
+R "$T" cold --model opus; want="$T/proj | -p --resume cold --model haiku /compact
+$T/proj | --resume cold --model opus"
+check "cold-resume compacts a cold, big session on haiku, then resumes it in its folder" '[ "$(cat "$T/log")" = "$want" ]'
+for s in warm small done; do R "$T" "$s"; check "cold-resume only resumes a $s session" '[ "$(cat "$T/log")" = "$T/proj | --resume $s" ]'; done
+touch -d '+1 minute' "$C/cold.jsonl"; R "$T/proj"
+check "cold-resume without an id takes the folder's newest session" '[ "$(head -1 "$T/log")" = "$T/proj | -p --resume cold --model haiku /compact" ]'
+R "$T" nope 2>/dev/null; check "cold-resume refuses an unknown session" '[ $? = 2 ] && [ ! -s "$T/log" ]'
+
 echo; [ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

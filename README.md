@@ -91,6 +91,25 @@ The hook reads these environment variables:
 - `SUBAGENT_CMD`: the command name to watch for, if you renamed or wrapped the script;
 - `SUBAGENT_REMIND_CALLS` and `SUBAGENT_REMIND_LINES`: the thresholds.
 
+## Optional: cheaper cold resumes for Claude Code
+
+Claude Code keeps a conversation in the prompt cache for an hour. Resume a big session after that and your main model writes the whole context to the cache again, at its cache-write price: about $1.20 for 150K tokens on Opus 5.5 at API list prices.
+
+`claude-cold-resume` checks the session first. If its last model call is over an hour old and its context is at least 100K tokens, it runs `/compact` on Haiku and then resumes. Your main model then re-caches only the summary and its system prompt: about $0.45 in that example, Haiku's part included. Compaction drops detail, so warm or smaller sessions just resume.
+
+```sh
+ln -s "$PWD/opencode-subagent/claude-cold-resume" ~/.local/bin/claude-cold-resume
+claude-cold-resume                              # newest session of the current folder
+claude-cold-resume <session-id> --model opus    # other flags go to `claude --resume`
+```
+
+To change the defaults (3600 s idle, 100000 tokens, `haiku`), set:
+- `CLAUDE_COLD_RESUME_IDLE_SECS`;
+- `CLAUDE_COLD_RESUME_MIN_TOKENS`;
+- `CLAUDE_COLD_RESUME_MODEL`.
+
+It needs python3, and `./test.sh` covers it with a fake `claude`.
+
 ## Test
 
 `./test.sh` runs offline against a fake `opencode`, so it needs no model. It covers modes, session binding, web mode (against a local server), the queue, the deadline, the cooldown and the hook.
