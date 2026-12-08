@@ -67,7 +67,8 @@ import glob, hashlib, html.parser, re, sys, urllib.request
 
 SKIP = {'script', 'style', 'noscript', 'svg', 'template'}
 BLOCK = set('address article aside blockquote br dd div dl dt figcaption figure footer h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table title tr ul'.split())
-FOLD = str.maketrans({'"': "'", '“': "'", '”': "'", '‘': "'", '’': "'", '–': '-', '—': '-', '`': None, '*': None})  # a quoted quote swaps " for '
+FOLD = str.maketrans({'"': "'", '“': "'", '”': "'", '‘': "'", '’': "'", '–': '-', '—': '-', '`': None, '*': None, '[': None, ']': None})  # a quoted quote swaps " for '
+TOOL_LINE = re.compile(r'(\x1b\[[0-9;]*m|\s)*[✱✗] ')  # shortcut: OpenCode 2.4's tool-call lines, e.g. ✱ Grep "<pattern>"; add a glyph if a new one shows up
 MAX = 5_000_000
 
 
@@ -149,13 +150,15 @@ def fetch(task):
 
 
 def norm(s):
+    s = re.sub(r'\]\([^)\s]*\)', ']', s)  # a markdown page's [text](url) reads as text
     return ' '.join(s.translate(FOLD).lower().split()).strip(' .,;:')
 
 
 def check(answer):
     pages = norm(' '.join(open(f, encoding='utf-8').read() for f in glob.glob('page-*.txt')))
     with open(answer, encoding='utf-8', errors='replace') as f:
-        quotes = [q for q in re.findall(r'["“]([^"“”\n]*)["”]', f.read()) if len(norm(q)) >= 20]
+        text = '\n'.join(l for l in f.read().replace('\\"', "'").splitlines() if not TOOL_LINE.match(l))
+    quotes = [q for q in re.findall(r'["“]([^"“”\n]*)["”]', text) if len(norm(q)) >= 20]
     missing = [q for q in quotes if not all(norm(part) in pages for part in re.split(r'\.\.\.|…', q))]
     if not quotes:
         print('[quote check: the answer has no quotes to check]')
