@@ -223,7 +223,7 @@ ARGS=(--archived)
 if [ "$MODE" != build ]; then
   # shortcut: replaces any OPENCODE_CONFIG_CONTENT you set yourself, for -r and -w runs only; merge JSON if someone needs both.
   export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_CONTENT='{"agent":{"subagent-consult":{"description":"Read-only worker for opencode-subagent -r: read, glob and grep only.","mode":"primary","permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny",".env":"deny",".env.*":"deny"},"glob":"allow","grep":"allow"}}}}'
-  ARGS+=(--agent subagent-consult)
+  ARGS+=(--standalone --agent subagent-consult)
 else
   ARGS+=(--agent build --auto)
 fi

@@ -28,6 +28,7 @@ fresh() { rm -rf "$T/cache"; }
 
 out=$("$S" -r 'find x'); rc=$?
 check "read-only run uses the injected deny-all agent" '[ $rc = 0 ] && grep -q -- "--agent subagent-consult" <<<"$out" && grep -q "DISABLE_PROJECT=1" <<<"$out" && grep -q "\"\\*\":\"deny\"" <<<"$out"'
+check "read-only run uses a private server so injected permissions apply" '[ $rc = 0 ] && grep -q -- "--standalone" <<<"$out"'
 check "read-only run sends no -m by default" '! grep -q -- " -m " <<<"$out"'
 sid=$(grep -o 'ses_[A-Za-z0-9]*' <<<"$out" | tail -1)
 out=$("$S" -s "$sid" 'more'); rc=$?

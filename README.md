@@ -4,7 +4,7 @@ Let Claude Code, Codex or any other coding agent hand grunt work to [OpenCode](h
 
 It is one bash script. It adds the parts a bare `opencode run` lacks:
 
-- **Read-only mode (`-r`).** The worker can only read, glob and grep below the current directory, and direct reads of `.env` files are denied. It has no shell, web or MCP tools. The agent is injected at run time, so you edit no config. A repo's own `opencode.json` or `.opencode/` can't re-open it either, because project config is switched off for these runs.
+- **Read-only mode (`-r`).** The worker can only read, glob and grep below the current directory, and direct reads of `.env` files are denied. It has no shell, web or MCP tools. The agent is injected at run time into a private OpenCode server, so you edit no config. A repo's own `opencode.json` or `.opencode/` can't re-open it either, because project config is switched off for these runs.
 - **Web mode (`-w`).** The script fetches the http(s) URLs named in the task itself and saves them as text. The worker is the read-only one, started in the folder holding those files, so it can't fetch anything else and no page can steer it to other sites. It is told to back each claim with a verbatim quote; the script checks every quote against the saved pages and prints the result under the answer.
 - **Sessions keep their mode.** A read-only session can never be resumed as a writable one.
 - **Queue.** Runs from one machine go one at a time, so parallel agents don't slow each other past the deadline or hog a shared model server.
