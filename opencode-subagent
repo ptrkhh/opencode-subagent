@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # opencode-subagent — hand a self-contained subtask to an OpenCode worker running any model.
-# usage: opencode-subagent [-r|-w] [-m <provider/model>] [-s <session-id>] [-t <secs>] '<task>'
+# usage: opencode-subagent [-r|-w] [-m <provider/model>] [-e <effort>] [-s <session-id>] [-t <secs>] '<task>'
 #   -r  read-only worker: may only read, glob and grep below the current directory
 #   -w  web worker: this script fetches the http(s) URLs in the task as text; a read-only worker answers from them, and its quotes are checked
 #   -m  model (default $OPENCODE_SUBAGENT_MODEL, else OpenCode's default)   -s  continue a prior session
-#   -t  deadline once the run leaves the queue, positive integer seconds, no leading zeros (default 1800)
+#   -t  deadline once the run leaves the queue, positive integer seconds, no leading zeros (default 3600)
+#   -e  reasoning effort: xhigh, high, low or off; requires a model and persists on session resume
 # exit 10 = in cooldown or queued >20 min behind this machine's other runs, 11 = worker infra failure/deadline (cooldown opened): do the work yourself, do not retry now.
 # Mode is bound to each session: a read-only session can NEVER resume as a writable one.
 set -uo pipefail
@@ -15,23 +16,25 @@ COOLDOWN_FILE="$CACHE_DIR/cooldown"
 TIMER=$(command -v gtimeout || command -v timeout) || { echo "$NAME: GNU timeout not found (macOS: brew install coreutils)" >&2; exit 2; }
 command -v flock >/dev/null || { echo "$NAME: flock not found (macOS: brew install flock)" >&2; exit 2; }
 MODEL="${OPENCODE_SUBAGENT_MODEL:-}"
-TIMEOUT="${OPENCODE_SUBAGENT_TIMEOUT:-1800}"
-SESSION=""; WANT_R=0; WANT_W=0
-while getopts ":m:s:t:rwh" o; do
+TIMEOUT="${OPENCODE_SUBAGENT_TIMEOUT:-3600}"
+SESSION=""; WANT_R=0; WANT_W=0; EFFORT=""
+while getopts ":m:e:s:t:rwh" o; do
   case $o in
     m) MODEL="$OPTARG" ;;
+    e) EFFORT="$OPTARG" ;;
     s) SESSION="$OPTARG" ;;
     t) TIMEOUT="$OPTARG" ;;
     r) WANT_R=1 ;;
     w) WANT_W=1 ;;
-    h) sed -n '2,9p' "$0"; exit 0 ;;
+    h) sed -n '2,10p' "$0"; exit 0 ;;
     \?) echo "$NAME: unknown flag -$OPTARG" >&2; exit 2 ;;
     :)  echo "$NAME: flag -$OPTARG needs an argument" >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND-1))
-[ $# -gt 0 ] || { echo "usage: $NAME [-r|-w] [-m provider/model] [-s <id>] [-t secs] '<task>'" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: $NAME [-r|-w] [-m provider/model] [-e effort] [-s <id>] [-t secs] '<task>'" >&2; exit 2; }
 case $TIMEOUT in (*[!0-9]*|''|0*) echo "$NAME: timeout must be a positive integer, got '$TIMEOUT'" >&2; exit 2 ;; esac
+case $EFFORT in ''|xhigh|high|low|off) ;; *) echo "$NAME: -e must be xhigh, high, low or off, got '$EFFORT'" >&2; exit 2 ;; esac
 # The worker can read everything below its directory, so never start it at the top of a home or the disk (-w runs it in its own folder).
 [ "$WANT_W" = 1 ] || case $PWD in ("$HOME"|/|"${HOME%/*}") echo "$NAME: refusing to run in $PWD: the worker can read everything below it. cd into the project first." >&2; exit 2 ;; esac
 
@@ -56,6 +59,14 @@ else
   MODE=build; [ "$WANT_R" = 1 ] && MODE=consult; [ "$WANT_W" = 1 ] && MODE=web
   SESSION="ses_$(head -c24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c20)"
   printf '%s' "$MODE" >"$CACHE_DIR/sess-$SESSION" || exit 2
+fi
+
+EFF_FILE="$CACHE_DIR/sess-$SESSION.effort"
+[ -z "$EFFORT" ] && [ -f "$EFF_FILE" ] && EFFORT=$(cat "$EFF_FILE")
+case $EFFORT in ''|xhigh|high|low|off) ;; *) echo "$NAME: invalid saved effort '$EFFORT'" >&2; exit 2 ;; esac
+if [ -n "$EFFORT" ]; then
+  [ -n "$MODEL" ] || { echo "$NAME: -e requires a model (-m or OPENCODE_SUBAGENT_MODEL)" >&2; exit 2; }
+  printf '%s' "$EFFORT" >"$EFF_FILE" || exit 2
 fi
 
 # --- web: this script fetches the pages and the worker only reads the saved text, so no page can make it fetch more.
@@ -208,7 +219,7 @@ open_breaker() {
 # consult and web = deny-all agent injected here, so it needs no config edits; a repo's opencode.json
 # or .opencode/ (config and plugins) could re-open it, so project config is switched off.
 ARGS=(--archived)
-[ -n "$MODEL" ] && ARGS+=(-m "$MODEL")
+[ -n "$MODEL" ] && ARGS+=(-m "${MODEL}${EFFORT:+#$EFFORT}")
 if [ "$MODE" != build ]; then
   # shortcut: replaces any OPENCODE_CONFIG_CONTENT you set yourself, for -r and -w runs only; merge JSON if someone needs both.
   export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_CONTENT='{"agent":{"subagent-consult":{"description":"Read-only worker for opencode-subagent -r: read, glob and grep only.","mode":"primary","permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny",".env":"deny",".env.*":"deny"},"glob":"allow","grep":"allow"}}}}'

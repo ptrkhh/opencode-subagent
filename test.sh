@@ -41,6 +41,26 @@ check "-r on a writable session is refused" '[ $rc = 2 ]'
 OPENCODE_SUBAGENT_MODEL=env/model "$S" 'x' >"$T/o" 2>&1; rc=$?
 check "model comes from OPENCODE_SUBAGENT_MODEL" '[ $rc = 0 ] && grep -q -- "-m env/model" "$T/o"'
 
+out=$("$S" -m prov/model -e high 'x'); rc=$?
+check "effort is sent with the model" '[ $rc = 0 ] && grep -q -- "-m prov/model#high" <<<"$out"'
+esid=$(grep -o 'ses_[A-Za-z0-9]*' <<<"$out" | tail -1)
+out=$("$S" -m prov/model -s "$esid" 'more'); rc=$?
+check "effort persists on session resume" '[ $rc = 0 ] && grep -q -- "-m prov/model#high" <<<"$out"'
+out=$("$S" -m prov/model -e low -s "$esid" 'more'); rc=$?
+check "effort can be changed on session resume" '[ $rc = 0 ] && grep -q -- "-m prov/model#low" <<<"$out"'
+"$S" -m prov/model -e medium 'x' >/dev/null 2>&1; check "invalid effort is refused" '[ $? = 2 ]'
+"$S" -e high 'x' >/dev/null 2>&1; check "effort without an explicit model is refused" '[ $? = 2 ]'
+
+cat >"$T/bin/gtimeout" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$TIMEOUT_LOG"
+exec /usr/bin/timeout "$@"
+EOF
+chmod +x "$T/bin/gtimeout"
+TIMEOUT_LOG="$T/timeout" "$S" 'x' >/dev/null 2>&1; rc=$?
+check "default deadline is 3600 seconds" '[ $rc = 0 ] && grep -q -- "^-k 10 3600 " "$T/timeout"'
+rm "$T/bin/gtimeout"
+
 "$S" -s ses_unknown 'x' >/dev/null 2>&1; check "unknown session is refused" '[ $? = 2 ]'
 "$S" -t 0 'x' >/dev/null 2>&1;          check "bad deadline is refused" '[ $? = 2 ]'
 (cd "$HOME" && "$S" -r 'x' >/dev/null 2>&1); check "refuses to run in \$HOME" '[ $? = 2 ]'
